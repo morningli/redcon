@@ -80,8 +80,9 @@ func (w *connWatcher) add(c *conn) {
 	w.conns[id] = c
 	w.mu.Unlock()
 
+	// EPOLLONESHOT: 断连事件只需通知一次，避免 fd 关闭前水平触发重复上报导致空转
 	ev := &syscall.EpollEvent{
-		Events: syscall.EPOLLRDHUP | syscall.EPOLLHUP | syscall.EPOLLERR,
+		Events: syscall.EPOLLRDHUP | syscall.EPOLLHUP | syscall.EPOLLERR | syscall.EPOLLONESHOT,
 		Fd:     id,
 	}
 	var ctlErr error
