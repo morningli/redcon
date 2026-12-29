@@ -3,14 +3,16 @@ package redcon
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"errors"
-	"github.com/morningli/mbuffer"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/morningli/mbuffer"
 )
 
 var (
@@ -21,6 +23,7 @@ var (
 	errIncompleteCommand      = errors.New("incomplete command")
 	errTooMuchData            = errors.New("too much data")
 	errNotServing             = errors.New("not serving")
+	errDisconnected           = errors.New("client disconnected")
 )
 
 const maxBufferCap = 262144
@@ -72,6 +75,14 @@ type Conn interface {
 	PeekPipeline() []*Request
 	// NetConn returns the base net.Conn connection
 	NetConn() net.Conn
+	// ConnContext returns the connection lifecycle context. It is canceled
+	// when the client is detected as disconnected, the connection is closed
+	// or the server is closed.
+	ConnContext() context.Context
+	// Done returns a channel that is closed when the connection lifecycle
+	// context is canceled. It can be used to abort work waiting on behalf of
+	// a client that is no longer connected.
+	Done() <-chan struct{}
 }
 
 // NewServer returns a new Redcon server configured on "tcp" network net.
@@ -123,6 +134,16 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// Cancel cancels the context of all active connections, which also cancels
+// in-flight requests derived from it. Connections stay open until their
+// handlers return and the connection loop exits, or until Close finishes
+// draining.
+func (s *Server) Cancel() {
+	if s.rootCancel != nil {
+		s.rootCancel()
+	}
+}
+
 // ListenAndServe serves incoming connections.
 func (s *Server) ListenAndServe() error {
 	return s.ListenServeAndSignal(nil)
@@ -154,6 +175,7 @@ func newServer() *Server {
 	s := &Server{
 		conns: make(map[*conn]bool),
 	}
+	s.rootCtx, s.rootCancel = context.WithCancel(context.Background())
 	return s
 }
 
@@ -227,6 +249,12 @@ func (s *Server) Serve(ln net.Listener) error {
 }
 
 func serve(s *Server) error {
+	watcher := newConnWatcher()
+	defer func() {
+		if watcher != nil {
+			watcher.close()
+		}
+	}()
 	defer func() {
 		s.ln.Close()
 		draining := s.GetDrainDeadline()
@@ -254,11 +282,15 @@ func serve(s *Server) error {
 		}
 		func() {
 			s.mu.Lock()
-			defer s.mu.Unlock()
+			conns := make([]*conn, 0, len(s.conns))
 			for c := range s.conns {
-				c.conn.Close()
+				conns = append(conns, c)
 			}
 			s.conns = nil
+			s.mu.Unlock()
+			for _, c := range conns {
+				_ = c.release()
+			}
 		}()
 	}()
 	for {
@@ -279,11 +311,14 @@ func serve(s *Server) error {
 			}
 			continue
 		}
+		ctx, cancel := context.WithCancel(s.rootCtx)
 		c := &conn{
-			conn: lnconn,
-			addr: lnconn.RemoteAddr().String(),
-			wr:   bufio.NewWriterSize(lnconn, 32<<10),
-			rd:   NewReader(lnconn),
+			conn:    lnconn,
+			addr:    lnconn.RemoteAddr().String(),
+			wr:      bufio.NewWriterSize(lnconn, 32<<10),
+			rd:      NewReader(lnconn),
+			connCtx: ctx,
+			cancel:  cancel,
 		}
 		s.mu.Lock()
 		c.idleClose = s.idleClose
@@ -300,9 +335,12 @@ func serve(s *Server) error {
 				_, err = res.WriteTo(c.wr)
 				_ = c.wr.Flush()
 				res.Free()
-				_ = c.Close()
+				_ = c.release()
 				continue
 			}
+		}
+		if watcher != nil {
+			watcher.add(c)
 		}
 		go handle(s, c)
 	}
@@ -314,7 +352,7 @@ func handle(s *Server, c *conn) {
 	defer func() {
 		if err != errDetached {
 			// do not close the connection when a detach is detected.
-			c.conn.Close()
+			_ = c.release()
 		}
 		func() {
 			// remove the conn from the server
@@ -334,6 +372,10 @@ func handle(s *Server, c *conn) {
 		draining := int64(0)
 		// read commands and feed back to the client
 		for {
+			if c.connCtx.Err() != nil {
+				c.freePendingCmds()
+				return errDisconnected
+			}
 			if draining == 0 {
 				draining = s.GetDrainDeadline()
 			}
@@ -361,6 +403,10 @@ func handle(s *Server, c *conn) {
 			c.cmds = cmds
 			beg := time.Now()
 			for len(c.cmds) > 0 {
+				if c.connCtx.Err() != nil {
+					c.freePendingCmds()
+					return errDisconnected
+				}
 				cmd := c.cmds[0]
 				if len(c.cmds) == 1 {
 					c.cmds = nil
@@ -381,12 +427,14 @@ func handle(s *Server, c *conn) {
 				if err != nil {
 					cmd.Free()
 					res.Free()
+					c.freePendingCmds()
 					return err
 				}
 				err = c.wr.Flush()
 				if err != nil {
 					cmd.Free()
 					res.Free()
+					c.freePendingCmds()
 					return err
 				}
 				cmd.FlushTime = time.Now()
@@ -401,25 +449,37 @@ func handle(s *Server, c *conn) {
 				return errDetached
 			}
 			if c.needClose {
-				_ = c.close()
 				return nil
 			}
 		}
 	}()
 }
 
+func (c *conn) freePendingCmds() {
+	for _, cmd := range c.cmds {
+		cmd.Free()
+	}
+	c.cmds = nil
+}
+
 // conn represents a client connection
 type conn struct {
-	conn      net.Conn
-	wr        *bufio.Writer
-	rd        *Reader
-	addr      string
-	ctx       interface{}
-	detached  bool
-	closed    bool
-	cmds      []*Request
-	idleClose time.Duration
-	needClose bool
+	conn         net.Conn
+	wr           *bufio.Writer
+	rd           *Reader
+	addr         string
+	ctx          interface{}
+	detached     bool
+	closed       bool
+	cmds         []*Request
+	idleClose    time.Duration
+	needClose    bool
+	connCtx      context.Context
+	cancel       context.CancelFunc
+	watcher      *connWatcher
+	watcherID    int32
+	releaseOnce  sync.Once
+	releaseError error
 }
 
 func (c *conn) LocalAddr() string {
@@ -430,9 +490,37 @@ func (c *conn) Close() error {
 	c.needClose = true
 	return nil
 }
-func (c *conn) close() error {
-	c.closed = true
-	return c.conn.Close()
+
+// release closes the underlying connection and cancels the connection
+// context. It is safe to call multiple times and from different goroutines.
+func (c *conn) release() error {
+	c.releaseOnce.Do(func() {
+		if c.watcher != nil {
+			c.watcher.remove(c)
+		}
+		if c.cancel != nil {
+			c.cancel()
+		}
+		c.closed = true
+		if c.conn != nil {
+			c.releaseError = c.conn.Close()
+		}
+	})
+	return c.releaseError
+}
+
+func (c *conn) ConnContext() context.Context {
+	if c.connCtx == nil {
+		return context.Background()
+	}
+	return c.connCtx
+}
+
+func (c *conn) Done() <-chan struct{} {
+	if c.connCtx == nil {
+		return nil
+	}
+	return c.connCtx.Done()
 }
 func (c *conn) Context() interface{}     { return c.ctx }
 func (c *conn) SetContext(v interface{}) { c.ctx = v }
@@ -521,7 +609,7 @@ func (dc *detachedConn) WriteRespond(r *Respond) (int64, error) {
 
 func (dc *detachedConn) Close() error {
 	dc.needClose = true
-	return dc.close()
+	return dc.release()
 }
 
 // Server defines a server for clients for managing client connections.
@@ -538,6 +626,8 @@ type Server struct {
 	done          bool
 	idleClose     time.Duration
 	drainDeadline int64 //unix timestamp
+	rootCtx       context.Context
+	rootCancel    context.CancelFunc
 
 	// AcceptError is an optional function used to handle Accept errors.
 	AcceptError func(err error)
