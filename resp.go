@@ -1,7 +1,9 @@
 package redcon
 
 import (
+	"bytes"
 	"fmt"
+	"github.com/morningli/mbuffer"
 	"reflect"
 	"sort"
 	"strconv"
@@ -13,18 +15,21 @@ type Type byte
 
 // Various RESP kinds
 const (
-	Integer = ':'
-	String  = '+'
-	Bulk    = '$'
-	Array   = '*'
-	Error   = '-'
+	Integer Type = ':'
+	String  Type = '+'
+	Bulk    Type = '$'
+	Array   Type = '*'
+	Error   Type = '-'
 )
 
+// RESP 表示一次解析后的 RESP 消息结构。
 type RESP struct {
 	Type  Type
-	Raw   []byte
-	Data  []byte
+	Raw   mbuffer.BufferView
+	Data  mbuffer.BufferView
+	Array []RESP
 	Count int
+	Null  bool
 }
 
 // ForEach iterates over each Array element
@@ -35,23 +40,27 @@ func (r RESP) ForEach(iter func(resp RESP) bool) {
 		if !iter(resp) {
 			return
 		}
-		data = data[n:]
+		data = data.Slice(n, data.Len())
 	}
 }
 
+// Bytes 返回 RESP 数据部分（Data）的字节内容（会发生拷贝）。
 func (r RESP) Bytes() []byte {
-	return r.Data
+	return r.Data.Bytes()
 }
 
+// String 将 RESP 数据部分（Data）转换为 string。
 func (r RESP) String() string {
-	return string(r.Data)
+	return string(r.Data.Bytes())
 }
 
+// Int 将 RESP 数据部分按十进制解析为 int64（解析失败返回 0）。
 func (r RESP) Int() int64 {
 	x, _ := strconv.ParseInt(r.String(), 10, 64)
 	return x
 }
 
+// Float 将 RESP 数据部分解析为 float64（解析失败返回 0）。
 func (r RESP) Float() float64 {
 	x, _ := strconv.ParseFloat(r.String(), 10)
 	return x
@@ -80,6 +89,7 @@ func (r RESP) Map() map[string]RESP {
 	return m
 }
 
+// MapGet 从 key/value 形式的 Array 中按 key 获取对应的值。
 func (r RESP) MapGet(key string) RESP {
 	if r.Type != Array {
 		return RESP{}
@@ -100,17 +110,18 @@ func (r RESP) MapGet(key string) RESP {
 	return val
 }
 
+// Exists 判断 r 是否为有效 RESP（Type != 0）。
 func (r RESP) Exists() bool {
 	return r.Type != 0
 }
 
 // ReadNextRESP returns the next resp in b and returns the number of bytes the
 // took up the result.
-func ReadNextRESP(b []byte) (n int, resp RESP) {
-	if len(b) == 0 {
+func ReadNextRESP(b mbuffer.BufferView) (n int, resp RESP) {
+	if b.Len() == 0 {
 		return 0, RESP{} // no data to read
 	}
-	resp.Type = Type(b[0])
+	resp.Type = Type(b.At(0))
 	switch resp.Type {
 	case Integer, String, Bulk, Array, Error:
 	default:
@@ -119,82 +130,84 @@ func ReadNextRESP(b []byte) (n int, resp RESP) {
 	// read to end of line
 	i := 1
 	for ; ; i++ {
-		if i == len(b) {
+		if i == b.Len() {
 			return 0, RESP{} // not enough data
 		}
-		if b[i] == '\n' {
-			if b[i-1] != '\r' {
+		if b.At(i) == '\n' {
+			if b.At(i-1) != '\r' {
 				return 0, RESP{} //, missing CR character
 			}
 			i++
 			break
 		}
 	}
-	resp.Raw = b[0:i]
-	resp.Data = b[1 : i-2]
+	resp.Raw = b.Slice(0, i)
+	resp.Data = b.Slice(1, i-2)
 	if resp.Type == Integer {
 		// Integer
-		if len(resp.Data) == 0 {
+		if resp.Data.Len() == 0 {
 			return 0, RESP{} //, invalid integer
 		}
 		var j int
-		if resp.Data[0] == '-' {
-			if len(resp.Data) == 1 {
+		if resp.Data.At(0) == '-' {
+			if resp.Data.Len() == 1 {
 				return 0, RESP{} //, invalid integer
 			}
 			j++
 		}
-		for ; j < len(resp.Data); j++ {
-			if resp.Data[j] < '0' || resp.Data[j] > '9' {
+		for ; j < resp.Data.Len(); j++ {
+			if resp.Data.At(j) < '0' || resp.Data.At(j) > '9' {
 				return 0, RESP{} // invalid integer
 			}
 		}
-		return len(resp.Raw), resp
+		return resp.Raw.Len(), resp
 	}
 	if resp.Type == String || resp.Type == Error {
 		// String, Error
-		return len(resp.Raw), resp
+		return resp.Raw.Len(), resp
 	}
 	var err error
-	resp.Count, err = strconv.Atoi(string(resp.Data))
+	resp.Count, err = strconv.Atoi(string(resp.Data.Bytes()))
 	if resp.Type == Bulk {
 		// Bulk
 		if err != nil {
 			return 0, RESP{} // invalid number of bytes
 		}
 		if resp.Count < 0 {
-			resp.Data = nil
+			resp.Data = mbuffer.BufferView{}
+			resp.Null = true
 			resp.Count = 0
-			return len(resp.Raw), resp
+			return resp.Raw.Len(), resp
 		}
-		if len(b) < i+resp.Count+2 {
+		if b.Len() < i+resp.Count+2 {
 			return 0, RESP{} // not enough data
 		}
-		if b[i+resp.Count] != '\r' || b[i+resp.Count+1] != '\n' {
+		if b.At(i+resp.Count) != '\r' || b.At(i+resp.Count+1) != '\n' {
 			return 0, RESP{} // invalid end of line
 		}
-		resp.Data = b[i : i+resp.Count]
-		resp.Raw = b[0 : i+resp.Count+2]
+		resp.Data = b.Slice(i, i+resp.Count)
+		resp.Raw = b.Slice(0, i+resp.Count+2)
 		resp.Count = 0
-		return len(resp.Raw), resp
+		return resp.Raw.Len(), resp
 	}
 	// Array
 	if err != nil {
 		return 0, RESP{} // invalid number of elements
 	}
 	var tn int
-	sdata := b[i:]
+	sdata := b.Slice(i, b.Len())
 	for j := 0; j < resp.Count; j++ {
 		rn, rresp := ReadNextRESP(sdata)
 		if rresp.Type == 0 {
 			return 0, RESP{}
 		}
 		tn += rn
-		sdata = sdata[rn:]
+		sdata = sdata.Slice(rn, sdata.Len())
+		resp.Array = append(resp.Array, rresp)
 	}
-	resp.Data = b[i : i+tn]
-	resp.Raw = b[0 : i+tn]
-	return len(resp.Raw), resp
+	resp.Data = b.Slice(i, i+tn)
+	resp.Raw = b.Slice(0, i+tn)
+	return resp.Raw.Len(), resp
 }
 
 // Kind is the kind of command
@@ -238,13 +251,11 @@ func ReadNextCommand(packet []byte, argsbuf [][]byte) (
 					return false, args[:0], Redis, packet, errInvalidMultiBulkLength
 				}
 				count, ok := parseInt(packet[s : i-1])
-				if !ok || count < 0 {
+				// Redis commands must be an Array with a positive number of elements.
+				if !ok || count <= 0 {
 					return false, args[:0], Redis, packet, errInvalidMultiBulkLength
 				}
 				i++
-				if count == 0 {
-					return true, args[:0], Redis, packet[i:], nil
-				}
 			nextArg:
 				for j := 0; j < count; j++ {
 					if i == len(packet) {
@@ -261,7 +272,7 @@ func ReadNextCommand(packet []byte, argsbuf [][]byte) (
 								return false, args[:0], Redis, packet, errInvalidBulkLength
 							}
 							n, ok := parseInt(packet[s : i-1])
-							if !ok || count <= 0 {
+							if !ok || n < 0 {
 								return false, args[:0], Redis, packet, errInvalidBulkLength
 							}
 							i++
@@ -422,64 +433,69 @@ func readTelnetCommand(packet []byte, argsbuf [][]byte) (
 }
 
 // appendPrefix will append a "$3\r\n" style redis prefix for a message.
-func appendPrefix(b []byte, c byte, n int64) []byte {
+func appendPrefix(b *mbuffer.BufferWriter, c byte, n int64) {
 	if n >= 0 && n <= 9 {
-		return append(b, c, byte('0'+n), '\r', '\n')
+		_, _ = b.Write([]byte{c, byte('0' + n), '\r', '\n'})
+		return
 	}
-	b = append(b, c)
-	b = strconv.AppendInt(b, n, 10)
-	return append(b, '\r', '\n')
+	_, _ = b.Write([]byte{c})
+	_, _ = b.Write(strconv.AppendInt(nil, n, 10))
+	_, _ = b.Write([]byte{'\r', '\n'})
 }
 
 // AppendUint appends a Redis protocol uint64 to the input bytes.
-func AppendUint(b []byte, n uint64) []byte {
-	b = append(b, ':')
-	b = strconv.AppendUint(b, n, 10)
-	return append(b, '\r', '\n')
+func AppendUint(b *mbuffer.BufferWriter, n uint64) {
+	_, _ = b.Write([]byte{':'})
+	_, _ = b.Write(strconv.AppendUint(nil, n, 10))
+	_, _ = b.Write([]byte{'\r', '\n'})
 }
 
 // AppendInt appends a Redis protocol int64 to the input bytes.
-func AppendInt(b []byte, n int64) []byte {
-	return appendPrefix(b, ':', n)
+func AppendInt(b *mbuffer.BufferWriter, n int64) {
+	appendPrefix(b, ':', n)
 }
 
 // AppendArray appends a Redis protocol array to the input bytes.
-func AppendArray(b []byte, n int) []byte {
-	return appendPrefix(b, '*', int64(n))
+func AppendArray(b *mbuffer.BufferWriter, n int) {
+	appendPrefix(b, '*', int64(n))
+}
+
+// AppendNullArray appends a Redis protocol null array "*-1\r\n" to the input bytes.
+func AppendNullArray(b *mbuffer.BufferWriter) {
+	_, _ = b.Write([]byte{'*', '-', '1', '\r', '\n'})
 }
 
 // AppendBulk appends a Redis protocol bulk byte slice to the input bytes.
-func AppendBulk(b []byte, bulk []byte) []byte {
-	b = appendPrefix(b, '$', int64(len(bulk)))
-	b = append(b, bulk...)
-	return append(b, '\r', '\n')
+func AppendBulk(b *mbuffer.BufferWriter, bulk []byte) {
+	appendPrefix(b, '$', int64(len(bulk)))
+	_, _ = b.Write(bulk)
+	_, _ = b.Write([]byte{'\r', '\n'})
 }
 
 // AppendBulkString appends a Redis protocol bulk string to the input bytes.
-func AppendBulkString(b []byte, bulk string) []byte {
-	b = appendPrefix(b, '$', int64(len(bulk)))
-	b = append(b, bulk...)
-	return append(b, '\r', '\n')
+func AppendBulkString(b *mbuffer.BufferWriter, bulk string) {
+	AppendBulk(b, []byte(bulk))
 }
 
 // AppendString appends a Redis protocol string to the input bytes.
-func AppendString(b []byte, s string) []byte {
-	b = append(b, '+')
-	b = append(b, stripNewlines(s)...)
-	return append(b, '\r', '\n')
+func AppendString(b *mbuffer.BufferWriter, s string) {
+	_, _ = b.Write([]byte{'+'})
+	_, _ = b.Write([]byte(stripNewlines(s)))
+	_, _ = b.Write([]byte{'\r', '\n'})
 }
 
 // AppendError appends a Redis protocol error to the input bytes.
-func AppendError(b []byte, s string) []byte {
-	b = append(b, '-')
-	b = append(b, stripNewlines(s)...)
-	return append(b, '\r', '\n')
+func AppendError(b *mbuffer.BufferWriter, s string) {
+	_, _ = b.Write([]byte{'-'})
+	_, _ = b.Write([]byte(stripNewlines(s)))
+	_, _ = b.Write([]byte{'\r', '\n'})
 }
 
 // AppendOK appends a Redis protocol OK to the input bytes.
-func AppendOK(b []byte) []byte {
-	return append(b, '+', 'O', 'K', '\r', '\n')
+func AppendOK(b *mbuffer.BufferWriter) {
+	_, _ = b.Write([]byte{'+', 'O', 'K', '\r', '\n'})
 }
+
 func stripNewlines(s string) string {
 	for i := 0; i < len(s); i++ {
 		if s[i] == '\r' || s[i] == '\n' {
@@ -492,32 +508,32 @@ func stripNewlines(s string) string {
 }
 
 // AppendTile38 appends a Tile38 message to the input bytes.
-func AppendTile38(b []byte, data []byte) []byte {
-	b = append(b, '$')
-	b = strconv.AppendInt(b, int64(len(data)), 10)
-	b = append(b, ' ')
-	b = append(b, data...)
-	return append(b, '\r', '\n')
+func AppendTile38(b *mbuffer.BufferWriter, data []byte) {
+	_, _ = b.Write([]byte{'$'})
+	_, _ = b.Write(strconv.AppendInt(nil, int64(len(data)), 10))
+	_, _ = b.Write([]byte{' '})
+	_, _ = b.Write(data)
+	_, _ = b.Write([]byte{'\r', '\n'})
 }
 
 // AppendNull appends a Redis protocol null to the input bytes.
-func AppendNull(b []byte) []byte {
-	return append(b, '$', '-', '1', '\r', '\n')
+func AppendNull(b *mbuffer.BufferWriter) {
+	_, _ = b.Write([]byte{'$', '-', '1', '\r', '\n'})
 }
 
 // AppendBulkFloat appends a float64, as bulk bytes.
-func AppendBulkFloat(dst []byte, f float64) []byte {
-	return AppendBulk(dst, strconv.AppendFloat(nil, f, 'f', -1, 64))
+func AppendBulkFloat(b *mbuffer.BufferWriter, f float64) {
+	AppendBulk(b, strconv.AppendFloat(nil, f, 'f', -1, 64))
 }
 
 // AppendBulkInt appends an int64, as bulk bytes.
-func AppendBulkInt(dst []byte, x int64) []byte {
-	return AppendBulk(dst, strconv.AppendInt(nil, x, 10))
+func AppendBulkInt(b *mbuffer.BufferWriter, x int64) {
+	AppendBulk(b, strconv.AppendInt(nil, x, 10))
 }
 
 // AppendBulkUint appends an uint64, as bulk bytes.
-func AppendBulkUint(dst []byte, x uint64) []byte {
-	return AppendBulk(dst, strconv.AppendUint(nil, x, 10))
+func AppendBulkUint(b *mbuffer.BufferWriter, x uint64) {
+	AppendBulk(b, strconv.AppendUint(nil, x, 10))
 }
 
 func prefixERRIfNeeded(msg string) string {
@@ -546,7 +562,9 @@ type SimpleInt int
 
 // SimpleError is for representing an error without adding the "ERR" prefix
 // from an *Any call.
-type SimpleError error
+type SimpleError string
+
+func (e SimpleError) Error() string { return string(e) }
 
 // Marshaler is the interface implemented by types that
 // can marshal themselves into a Redis response type from an *Any call.
@@ -569,70 +587,70 @@ type Marshaler interface {
 //	SimpleInt       -> integer
 //	Marshaler       -> raw bytes
 //	everything-else -> bulk-string representation using fmt.Sprint()
-func AppendAny(b []byte, v interface{}) []byte {
+func AppendAny(b *mbuffer.BufferWriter, v interface{}) {
 	switch v := v.(type) {
 	case SimpleString:
-		b = AppendString(b, string(v))
+		AppendString(b, string(v))
 	case SimpleInt:
-		b = AppendInt(b, int64(v))
+		AppendInt(b, int64(v))
 	case SimpleError:
-		b = AppendError(b, v.Error())
+		AppendError(b, v.Error())
 	case nil:
-		b = AppendNull(b)
+		AppendNull(b)
 	case error:
-		b = AppendError(b, prefixERRIfNeeded(v.Error()))
+		AppendError(b, prefixERRIfNeeded(v.Error()))
 	case string:
-		b = AppendBulkString(b, v)
+		AppendBulkString(b, v)
 	case []byte:
 		if v == nil {
-			b = AppendNull(b)
+			AppendNull(b)
 		} else {
-			b = AppendBulk(b, v)
+			AppendBulk(b, v)
 		}
 	case bool:
 		if v {
-			b = AppendBulkString(b, "1")
+			AppendBulkString(b, "1")
 		} else {
-			b = AppendBulkString(b, "0")
+			AppendBulkString(b, "0")
 		}
 	case int:
-		b = AppendBulkInt(b, int64(v))
+		AppendBulkInt(b, int64(v))
 	case int8:
-		b = AppendBulkInt(b, int64(v))
+		AppendBulkInt(b, int64(v))
 	case int16:
-		b = AppendBulkInt(b, int64(v))
+		AppendBulkInt(b, int64(v))
 	case int32:
-		b = AppendBulkInt(b, int64(v))
+		AppendBulkInt(b, int64(v))
 	case int64:
-		b = AppendBulkInt(b, int64(v))
+		AppendBulkInt(b, int64(v))
 	case uint:
-		b = AppendBulkUint(b, uint64(v))
+		AppendBulkUint(b, uint64(v))
 	case uint8:
-		b = AppendBulkUint(b, uint64(v))
+		AppendBulkUint(b, uint64(v))
 	case uint16:
-		b = AppendBulkUint(b, uint64(v))
+		AppendBulkUint(b, uint64(v))
 	case uint32:
-		b = AppendBulkUint(b, uint64(v))
+		AppendBulkUint(b, uint64(v))
 	case uint64:
-		b = AppendBulkUint(b, uint64(v))
+		AppendBulkUint(b, uint64(v))
 	case float32:
-		b = AppendBulkFloat(b, float64(v))
+		AppendBulkFloat(b, float64(v))
 	case float64:
-		b = AppendBulkFloat(b, float64(v))
+		AppendBulkFloat(b, float64(v))
 	case Marshaler:
-		b = append(b, v.MarshalRESP()...)
+		_, _ = b.Write(v.MarshalRESP())
 	default:
 		vv := reflect.ValueOf(v)
 		switch vv.Kind() {
 		case reflect.Slice:
 			n := vv.Len()
-			b = AppendArray(b, n)
+			AppendArray(b, n)
 			for i := 0; i < n; i++ {
-				b = AppendAny(b, vv.Index(i).Interface())
+				AppendAny(b, vv.Index(i).Interface())
 			}
 		case reflect.Map:
 			n := vv.Len()
-			b = AppendArray(b, n*2)
+			AppendArray(b, n*2)
 			var i int
 			var strKey bool
 			var strsKeyItems []strKeyItem
@@ -651,8 +669,8 @@ func AppendAny(b []byte, v interface{}) []byte {
 						key.(string), iter.Value().Interface(),
 					}
 				} else {
-					b = AppendAny(b, key)
-					b = AppendAny(b, iter.Value().Interface())
+					AppendAny(b, key)
+					AppendAny(b, iter.Value().Interface())
 				}
 				i++
 			}
@@ -661,18 +679,90 @@ func AppendAny(b []byte, v interface{}) []byte {
 					return strsKeyItems[i].key < strsKeyItems[j].key
 				})
 				for _, item := range strsKeyItems {
-					b = AppendBulkString(b, item.key)
-					b = AppendAny(b, item.value)
+					AppendBulkString(b, item.key)
+					AppendAny(b, item.value)
 				}
 			}
 		default:
-			b = AppendBulkString(b, fmt.Sprint(v))
+			AppendBulkString(b, fmt.Sprint(v))
 		}
 	}
-	return b
 }
 
 type strKeyItem struct {
 	key   string
 	value interface{}
+}
+
+// RedisEncode : 将二进制 []byte 转换为 redis-cli 风格字符串 (不带首尾引号)
+func RedisEncode(data []byte) []byte {
+	// 1. 快速扫描，确定是否需要转码
+	firstIdx := -1
+	for i, b := range data {
+		if b < 32 || b > 126 || b == '\\' || b == '"' {
+			firstIdx = i
+			break
+		}
+	}
+
+	// 2. 不需要转码则直接返回
+	if firstIdx == -1 {
+		return data
+	}
+
+	// 3. 需要转码，初始化缓冲区并拷贝已检查的部分
+	buf := bytes.NewBuffer(make([]byte, 0, len(data)+16))
+	buf.Write(data[:firstIdx])
+
+	// 4. 处理剩余部分，通过查表或简单的条件判断减少嵌套
+	for _, b := range data[firstIdx:] {
+		// 特殊转义处理
+		if b == '\\' {
+			buf.WriteString(`\\`)
+			continue
+		}
+		if b == '"' {
+			buf.WriteString(`\"`)
+			continue
+		}
+		if b == '\n' {
+			buf.WriteString(`\n`)
+			continue
+		}
+		if b == '\r' {
+			buf.WriteString(`\r`)
+			continue
+		}
+		if b == '\t' {
+			buf.WriteString(`\t`)
+			continue
+		}
+
+		// 可见字符处理
+		if b >= 32 && b <= 126 {
+			buf.WriteByte(b)
+			continue
+		}
+
+		// 二进制数据处理
+		fmt.Fprintf(buf, "\\x%02x", b)
+	}
+
+	return buf.Bytes()
+}
+
+// RedisDecode : 将 redis-cli 风格字符串还原为原始二进制 []byte
+func RedisDecode(s []byte) ([]byte, error) {
+	if len(s) == 0 {
+		return []byte{}, nil
+	}
+	// 组合 ["内容"] 格式进行还原
+	quoted := append([]byte{'"'}, s...)
+	quoted = append(quoted, '"')
+
+	res, err := strconv.Unquote(string(quoted))
+	if err != nil {
+		return nil, err
+	}
+	return []byte(res), nil
 }
